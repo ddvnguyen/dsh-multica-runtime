@@ -211,6 +211,25 @@ export type OutboundFrame =
    * size record the decision log keeps.
    */
   | { v: typeof PROTOCOL_VERSION; type: 'summary'; request_id: string; session_id: string; summary: string; summary_tokens: number }
+  /**
+   * Harness-native background work observed while the root agent is idle:
+   * DSH subagent runs and owned `ctx.jobs` jobs. Additive at protocol v1; a
+   * daemon that predates it ignores the frame, and one that knows it stamps
+   * liveness so its idle watchdog never treats a busy wait as a hung run.
+   */
+  | {
+    v: typeof PROTOCOL_VERSION
+    type: 'progress'
+    request_id: string
+    source: 'jobs' | 'subagents' | 'quiescence'
+    phase: 'waiting' | 'started' | 'updated' | 'settled' | 'stopped' | 'heartbeat' | 'timeout'
+    id?: string
+    kind?: string
+    label?: string
+    status?: string
+    detail?: string
+    active?: number
+  }
   | { v: typeof PROTOCOL_VERSION; type: 'text'; request_id: string; content: string }
   | { v: typeof PROTOCOL_VERSION; type: 'thinking'; request_id: string; content: string }
   | { v: typeof PROTOCOL_VERSION; type: 'tool_call'; request_id: string; call_id: string; name: string; arguments: string }
