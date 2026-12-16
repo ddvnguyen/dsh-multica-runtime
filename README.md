@@ -22,6 +22,10 @@ currently validated against `@deepseek-ai/dsh@0.2.1-rc.2` and `0.2.2-rc.3` and
 their matching `@deepseek-ai/dsh-*` package families; 0.2.2 renamed the subagent
 wait to `waitForTreeWork`, and the bridge calls whichever name the loaded
 service exposes, failing the run when a mounted service exposes neither.
+Background work is joined through the optional `subagents` and `jobs` services
+of the loaded profile (`dsh-base` mounts `@deepseek-ai/dsh-jobs-local` as
+`ctx.jobs` and `@deepseek-ai/dsh-tool-jobs`); a profile that mounts neither
+keeps the old behaviour.
 `engines.dsh` declares the supported range
 (`>=0.2.1-rc.2 <0.3.0`); DSH refuses to load the bundle outside it. DSH 0.1.x
 needs the previous `0.1.0-private.1` build.
@@ -57,6 +61,17 @@ The runtime contract includes:
 
 - model and thinking-level discovery from DSH itself;
 - committed text, reasoning, tool, result, and token-usage events;
+- harness-native background work (M-970): quiescence waits for both
+  `subagents.waitForTreeWork`/`waitForChildren` and live `ctx.jobs` jobs owned
+  by the session (`running`/`stopping`), letting DSH's own completion
+  notifications wake the root for another round. A live job may hold the run
+  open for `MULTICA_DSH_BACKGROUND_TIMEOUT_MS` (default 60 minutes; `0`
+  disables the bound); past it the bridge kills the remaining owned jobs,
+  notes what it stopped in the result, and finishes. Cancel stops owned jobs
+  and descendants before converging the root. Additive `progress` frames
+  (source `jobs`, `subagents`, or `quiescence` heartbeat) report lifecycle
+  edges so the daemon's idle watchdog never mistakes a busy wait for a hung
+  run; older daemons ignore them;
 - cooperative cancellation and durable session resume;
 - canonical Multica MCP configuration translated to DSH stdio or
   streamable-HTTP clients;

@@ -59,12 +59,34 @@ import {
   summaryOverCapMessage,
   summaryTokenEstimate,
 } from './summary-budget.js'
-import { settleCancelled as settleCancelledAgent, waitForQuiescence, type SubagentLifecycle } from './lifecycle.js'
+import {
+  DEFAULT_JOB_WAIT_TIMEOUT_MS,
+  describeJob,
+  settleCancelled as settleCancelledAgent,
+  waitForQuiescence,
+  type JobLifecycle,
+  type LifecycleProgress,
+  type SubagentLifecycle,
+} from './lifecycle.js'
 
 export const name = 'multica-dsh-runtime'
 export const inject = ['cmdlineArgs', 'agents', 'agentDefaultModel', 'sessions', 'llm']
 
-const PLUGIN_VERSION = '0.2.0-private.3'
+const PLUGIN_VERSION = '0.2.0-private.4'
+
+/**
+ * How long owned background work (DSH jobs) may hold a run open after the root
+ * yields. Overridable with MULTICA_DSH_BACKGROUND_TIMEOUT_MS; 0 disables the
+ * bound. Kept below the daemon's default 2h idle watchdog so a runaway job is
+ * reported by the bridge instead of force-stopped as a hung run.
+ */
+function backgroundWaitTimeoutMs(): number {
+  const raw = process.env.MULTICA_DSH_BACKGROUND_TIMEOUT_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_JOB_WAIT_TIMEOUT_MS
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_JOB_WAIT_TIMEOUT_MS
+  return Math.floor(parsed)
+}
 
 interface ActiveRun {
   command: ExecuteCommand
@@ -492,11 +514,71 @@ function subagentLifecycle(ctx: Context): SubagentLifecycle | undefined {
   return ctx.get('subagents') as SubagentLifecycle | undefined
 }
 
-/** Stop descendants, then converge the cancelled root without joining child-woken rounds. */
-function settleCancelled(ctx: Context, agent: Agent): Promise<void> {
-  return settleCancelledAgent(subagentLifecycle(ctx), agent, (error) => {
-    writeDiagnostic(`subagent drain failed: ${errorMessage(error)}`)
+function jobLifecycle(ctx: Context): JobLifecycle | undefined {
+  return ctx.get('jobs') as JobLifecycle | undefined
+}
+
+function writeProgress(active: ActiveRun, event: LifecycleProgress): void {
+  writeFrame({
+    v: PROTOCOL_VERSION,
+    type: 'progress',
+    request_id: active.command.request_id,
+    ...event,
   })
+}
+
+interface SubagentRunEvent {
+  readonly runId?: string
+  readonly provider?: string
+  readonly parentSessionId?: string
+  readonly id?: string
+  readonly stopReason?: string
+}
+
+/**
+ * Forward DSH subagent start/end lifecycle edges as `progress` frames for this
+ * run's tree (the root plus tracked descendants), so a long-running child
+ * still counts as activity for the daemon's idle watchdog.
+ */
+function installSubagentProgress(ctx: Context, activeRef: { current?: ActiveRun }): void {
+  const tree = new Set<string>()
+  const events = ctx as unknown as {
+    on(name: string, listener: (info: SubagentRunEvent) => void): () => void
+  }
+  const emit = (phase: 'started' | 'settled', info: SubagentRunEvent): void => {
+    const active = activeRef.current
+    if (active?.agent === undefined) return
+    const root = String(active.agent.session.id)
+    const parent = info.parentSessionId === undefined ? '' : String(info.parentSessionId)
+    const id = info.id === undefined ? '' : String(info.id)
+    if (parent !== root && !tree.has(parent)) return
+    if (id !== '') tree.add(id)
+    writeFrame({
+      v: PROTOCOL_VERSION,
+      type: 'progress',
+      request_id: active.command.request_id,
+      source: 'subagents',
+      phase,
+      ...id === '' ? {} : { id },
+      ...info.provider === undefined ? {} : { kind: info.provider, label: info.provider },
+      status: phase === 'settled' ? info.stopReason ?? 'settled' : 'running',
+    })
+  }
+  events.on('subagent/start', info => emit('started', info))
+  events.on('subagent/end', info => emit('settled', info))
+}
+
+/** Stop live owned jobs and descendants, then converge the cancelled root without joining child-woken rounds. */
+function settleCancelled(ctx: Context, agent: Agent, active: ActiveRun): Promise<void> {
+  return settleCancelledAgent(
+    subagentLifecycle(ctx),
+    jobLifecycle(ctx),
+    agent,
+    (error) => {
+      writeDiagnostic(`subagent/job drain failed: ${errorMessage(error)}`)
+    },
+    (event) => writeProgress(active, event),
+  )
 }
 
 /** Settle any still-running descendants before the root handle is disposed. */
@@ -780,9 +862,25 @@ async function execute(ctx: Context, active: ActiveRun): Promise<number> {
         content: [{ type: 'text', text: created.prompt }],
         source: { kind: 'user' },
       }))
-      outcome = await waitForQuiescence(subagentLifecycle(ctx), handle.agent, active.cancel.signal)
+      outcome = await waitForQuiescence(
+        subagentLifecycle(ctx),
+        jobLifecycle(ctx),
+        handle.agent,
+        active.cancel.signal,
+        {
+          jobTimeoutMs: backgroundWaitTimeoutMs(),
+          onProgress: (event) => writeProgress(active, event),
+          onBackgroundTimeout: (stopped) => {
+            const list = stopped.map(describeJob).join('; ')
+            writeDiagnostic(`background wait limit reached; stopped ${list === '' ? 'no live jobs' : list}`)
+            const notice = `[Multica: background wait limit reached; stopped ${list === '' ? 'no live jobs' : list}]`
+            active.lastText = active.lastText === '' ? notice : `${active.lastText}\n\n${notice}`
+          },
+          onError: (error) => writeDiagnostic(`job stop failed: ${errorMessage(error)}`),
+        },
+      )
     }
-    if (outcome === 'cancelled' || active.cancelRequested) await settleCancelled(ctx, handle.agent)
+    if (outcome === 'cancelled' || active.cancelRequested) await settleCancelled(ctx, handle.agent, active)
     else await drainDescendants(ctx, handle.agent)
     active.teardown = true
     await sessions.flush(handle.agent.session)
@@ -802,7 +900,7 @@ async function execute(ctx: Context, active: ActiveRun): Promise<number> {
   } catch (error: unknown) {
     if (handle !== undefined) {
       try {
-        await settleCancelled(ctx, handle.agent)
+        await settleCancelled(ctx, handle.agent, active)
         await sessions.flush(handle.agent.session)
         await handle.dispose()
       } catch (cleanupError: unknown) {
@@ -956,6 +1054,7 @@ async function stdio(ctx: Context): Promise<number> {
   ctx.on('session/event', (session, event: SessionEvent) => {
     if (activeRef.current !== undefined) observeSessionEvent(activeRef.current, session, event)
   })
+  installSubagentProgress(ctx, activeRef)
 
   const input = createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity })
   const firstCommand = Promise.withResolvers<FirstCommand>()
