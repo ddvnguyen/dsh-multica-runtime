@@ -133,11 +133,30 @@ export interface RuntimeQuestionOption {
  * seam unchanged: the question IS a plan submission, `approve` names the
  * option that approves it, and the question's `detail` carries the plan.
  */
-export interface RuntimeQuestionIntent {
+export interface RuntimePlanReviewIntent {
   kind: 'plan-review'
   approve: string
   callId?: string
 }
+
+/**
+ * Approval presentation intent, passed through from dsh's user-questions
+ * seam unchanged: a blocking permission decision with fixed actions.
+ */
+export interface RuntimeApprovalIntent {
+  kind: 'approval'
+  approve: string
+  reject: string
+  remember?: { approve: string; reject: string }
+  subject?: { name: string; icon?: string }
+  display?: {
+    question: { en: string; [locale: string]: string }
+    detail?: { en: string; [locale: string]: string }
+    approve?: { en: string; [locale: string]: string }
+  }
+}
+
+export type RuntimeQuestionIntent = RuntimePlanReviewIntent | RuntimeApprovalIntent
 
 /** One question of an outbound `question` frame; mirrors dsh's AskUserQuestionItem. */
 export interface RuntimeQuestion {

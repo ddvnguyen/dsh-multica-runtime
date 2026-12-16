@@ -4,14 +4,12 @@ import { isAbsolute, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  installModelSelection,
   type Agent,
   type AgentHandle,
   type AgentRegistry,
   type AgentSetup,
   type CreateAgentOptions,
   type ModelSelection,
-  type ModelSelectionRef,
   type ResumeAgentOptions,
 } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-compaction'
@@ -64,7 +62,7 @@ import { settleCancelled as settleCancelledAgent, waitForQuiescence, type Subage
 export const name = 'multica-dsh-runtime'
 export const inject = ['cmdlineArgs', 'agents', 'agentDefaultModel', 'sessions', 'llm']
 
-const PLUGIN_VERSION = '0.2.0-private.3'
+const PLUGIN_VERSION = '0.3.0-rc.3'
 
 interface ActiveRun {
   command: ExecuteCommand
@@ -368,6 +366,10 @@ function mcpConfig(server: McpServerInput, taskCwd: string): McpClient.Config {
     serverName: normalizeMcpServerName(server.name),
     toolCallTimeoutMs: server.tool_call_timeout_ms ?? 60_000,
     failOnStartupError: true,
+    closeTimeoutMs: 30_000,
+    expandTemplates: false,
+    toolLoading: 'eager' as const,
+    catalogDescriptionMaxLength: 2048,
   }
   if (server.transport === 'stdio') {
     return {
@@ -655,9 +657,7 @@ async function createOrResumeAgent(
 ): Promise<{ handle: AgentHandle; resumed: boolean; prompt: string }> {
   const agents = ctx.get('agents')
   if (agents === undefined) throw new Error('DSH agent registry is unavailable')
-  const selected: ModelSelectionRef = { current: selection, assembled: undefined }
   const setup = async (agentCtx: Context): Promise<void> => {
-    installModelSelection(agentCtx, selected)
     agentCtx.on('approval/request', (_request, next) => {
       if (active.cancelRequested) return Promise.resolve<ApprovalOutcome>('cancelled')
       return Promise.resolve<ApprovalOutcome>('allowed-once').catch(() => next())
@@ -764,6 +764,8 @@ async function execute(ctx: Context, active: ActiveRun): Promise<number> {
     const selection = await resolveSelection(ctx, active.command)
     const created = await createOrResumeAgent(ctx, active, selection)
     handle = created.handle
+    // Apply model selection via the new 0.3.0 API: agent.model.select(selection)
+    handle.agent.model.select({ provider: selection.provider, model: selection.model, ...(selection.reasoningEffort !== undefined ? { reasoningEffort: selection.reasoningEffort } : {}) })
     active.agent = handle.agent
     await handle.agent.whenIdle()
     active.firstSeq = handle.agent.session.seq
@@ -862,13 +864,14 @@ async function summarize(ctx: Context, command: SummarizeCommand): Promise<numbe
       resumeSessionId: SessionId(command.session_id),
       agentOptions: options,
       setup: (agentCtx: Context): void => {
-        installModelSelection(agentCtx, { current: selection, assembled: undefined } satisfies ModelSelectionRef)
         // Compaction makes one model call; headless there is nobody to ask,
         // same allow-once posture the execute path takes.
         agentCtx.on('approval/request', (_request, next) =>
           Promise.resolve<ApprovalOutcome>('allowed-once').catch(() => next()))
       },
     })
+    // Apply model selection via the new 0.3.0 API after resume
+    handle.agent.model.select({ provider: selection.provider, model: selection.model, ...(selection.reasoningEffort !== undefined ? { reasoningEffort: selection.reasoningEffort } : {}) })
     await handle.agent.whenIdle()
     const agent = handle.agent
     const result = await compaction.compactNow({
