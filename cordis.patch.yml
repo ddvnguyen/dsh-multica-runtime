@@ -35,3 +35,34 @@
     # must never race its shutdown after a result is emitted.
     - id: headless-runner
       name: '@multica-ai/dsh-runtime'
+
+# M-904: codemode + compact skill catalog + compaction headroom + prune unused tools.
+- id: compaction-basic
+  config:
+    headroomTokens: 16384
+
+- id: tool-skill
+  config:
+    catalogMode: compact
+
+- id: tool-goal
+  disabled: true
+
+- id: tool-workflow
+  disabled: true
+
+- id: mcp-resources
+  disabled: true
+
+- id: tool-executor-native
+  disabled: true
+
+- id: tool-executor-ptc
+  disabled: false
+  config:
+    presentation: !!js process.env.MULTICA_DSH_TOOLS_MODE ?? 'codemode'
+    nativeTools:
+      - ask_user_question
+      - exit_plan_mode
+      - todo_write
+      - skill
