@@ -38,6 +38,17 @@ export interface ExecuteCommand {
   cwd: string
   prompt: string
   resume_session_id?: string
+  /**
+   * S3-B2 (M-138) seeded start: fork a NEW session from `fork_parent`, seeded
+   * with `seed` instead of resuming it. Mutually exclusive with
+   * `resume_session_id` — a fork starts a child session, a resume continues the
+   * parent. Additive at protocol v1: the daemon sends both fields only after
+   * the `ready` frame advertised the `fork` capability, so a bridge that
+   * predates them never receives them.
+   */
+  fork_parent?: string
+  /** The inherited text of a forked session: the parent's summary plus this run's trigger. */
+  seed?: string
   model?: ModelSelectionInput
   reasoning_effort?: string
   mcp_servers: McpServerInput[]
@@ -49,7 +60,56 @@ export interface CancelCommand {
   request_id: string
 }
 
-export type InboundCommand = ExecuteCommand | CancelCommand
+/**
+ * Deliver a human message to the agent's runtime inbox at the next step
+ * boundary (`steer`) or as the next turn (`queue`). Both are additive at
+ * protocol v1; the daemon sends them only after the `ready` frame advertised
+ * `steer`/`queue`, and reads the run's state back on the `inbox_state` frame.
+ */
+export interface SteerCommand {
+  v: typeof PROTOCOL_VERSION
+  type: 'steer'
+  request_id: string
+  message: string
+}
+
+export interface QueueCommand {
+  v: typeof PROTOCOL_VERSION
+  type: 'queue'
+  request_id: string
+  message: string
+}
+
+/**
+ * Compact one idle session with dsh's own compaction seam and return the
+ * summary (S3-B1 / M-137). It is a FIRST command — an alternative to
+ * `execute` on a fresh stdio process — because the session's run has already
+ * ended and its process with it; the daemon's per-session cache clock sends it
+ * only when it fires at TTL−margin. Additive at protocol v1: a bridge that
+ * predates it never advertises the `summarize` capability, and the daemon
+ * never sends the command without that advertisement.
+ *
+ * `max_tokens` is the summary size budget in tokens. It is sent only to a
+ * bridge advertising `capabilities.summarize_max_tokens`; absent means no
+ * budget. A summary whose token estimate exceeds it is not reported: the
+ * bridge fails the command with `DSH_SUMMARY_OVER_CAP` without flushing the
+ * compacted session.
+ */
+export interface SummarizeCommand {
+  v: typeof PROTOCOL_VERSION
+  type: 'summarize'
+  request_id: string
+  session_id: string
+  model?: ModelSelectionInput
+  max_tokens?: number
+}
+
+export type FirstCommand = ExecuteCommand | SummarizeCommand
+
+export type InboundCommand = ExecuteCommand | SummarizeCommand | CancelCommand | AnswerCommand | SteerCommand | QueueCommand
+
+/** Every command that may follow `execute` on a run's stdio stream. */
+export type PostExecuteCommand = Exclude<InboundCommand, FirstCommand>
 
 export interface RuntimeModelFrame {
   id: string
@@ -62,6 +122,75 @@ export interface RuntimeModelFrame {
   }
 }
 
+/** One selectable answer offered by an ask/plan question. */
+export interface RuntimeQuestionOption {
+  label: string
+  description?: string
+}
+
+/**
+ * Plan-review presentation intent, passed through from dsh's user-questions
+ * seam unchanged: the question IS a plan submission, `approve` names the
+ * option that approves it, and the question's `detail` carries the plan.
+ */
+export interface RuntimePlanReviewIntent {
+  kind: 'plan-review'
+  approve: string
+  callId?: string
+}
+
+/**
+ * Approval presentation intent, passed through from dsh's user-questions
+ * seam unchanged: a blocking permission decision with fixed actions.
+ */
+export interface RuntimeApprovalIntent {
+  kind: 'approval'
+  approve: string
+  reject: string
+  remember?: { approve: string; reject: string }
+  subject?: { name: string; icon?: string }
+  display?: {
+    question: { en: string; [locale: string]: string }
+    detail?: { en: string; [locale: string]: string }
+    approve?: { en: string; [locale: string]: string }
+  }
+}
+
+export type RuntimeQuestionIntent = RuntimePlanReviewIntent | RuntimeApprovalIntent
+
+/** One question of an outbound `question` frame; mirrors dsh's AskUserQuestionItem. */
+export interface RuntimeQuestion {
+  id: string
+  question: string
+  detail?: string
+  header?: string
+  options?: RuntimeQuestionOption[]
+  multiSelect?: boolean
+  intent?: RuntimeQuestionIntent
+}
+
+/** One question's answer in an `answer` command. */
+export interface RuntimeAnswerItem {
+  id: string
+  selected: string[]
+  custom?: string
+}
+
+/**
+ * Resolves one parked ask. Additive at protocol v1: the daemon sends it only
+ * after the bridge's ready frame advertised the `questions` capability, and a
+ * bridge that predates it never emits a `question` frame. An answer for an
+ * unknown or already-settled question is ignored with a stderr diagnostic —
+ * a stale reply must not tear down the run.
+ */
+export interface AnswerCommand {
+  v: typeof PROTOCOL_VERSION
+  type: 'answer'
+  request_id: string
+  call_id: string
+  answers: RuntimeAnswerItem[]
+}
+
 export type OutboundFrame =
   | {
     v: typeof PROTOCOL_VERSION
@@ -69,21 +198,42 @@ export type OutboundFrame =
     runtime: 'dsh'
     plugin_version: string
     capabilities: {
-      resume: true
-      cancel: true
-      models: true
-      thinking: true
-      usage: true
-      tools: true
-      mcp: ['stdio', 'streamable-http']
+      resume: true,
+      cancel: true,
+      models: true,
+      thinking: true,
+      usage: true,
+      tools: true,
+      questions: true,
+      steer: true,
+      queue: true,
+      summarize: boolean,
+      /** `summarize.max_tokens` is honoured; true exactly when `summarize` is. */
+      summarize_max_tokens: boolean,
+      /**
+       * S3-B2 (M-138): this bridge can start a session seeded from a summary
+       * (`execute.fork_parent` + `execute.seed`). The daemon sends a fork only
+       * to a bridge that advertises it, so a deployment still running the
+       * previous bridge keeps resuming.
+       */
+      fork: true,
+      mcp: ['stdio', 'streamable-http'],
     }
   }
   | { v: typeof PROTOCOL_VERSION; type: 'probe'; runtime: 'dsh'; plugin_version: string; protocol_version: number }
   | { v: typeof PROTOCOL_VERSION; type: 'models'; models: RuntimeModelFrame[] }
   | { v: typeof PROTOCOL_VERSION; type: 'session'; request_id: string; session_id: string; resumed: boolean }
+  /**
+   * The summary dsh's compaction produced for a `summarize` command. The
+   * daemon stores it beside the session (S3-B1); `summary_tokens` is the
+   * bridge's length/4 estimate (`summaryTokenEstimate`), good enough for the
+   * size record the decision log keeps.
+   */
+  | { v: typeof PROTOCOL_VERSION; type: 'summary'; request_id: string; session_id: string; summary: string; summary_tokens: number }
   | { v: typeof PROTOCOL_VERSION; type: 'text'; request_id: string; content: string }
   | { v: typeof PROTOCOL_VERSION; type: 'thinking'; request_id: string; content: string }
   | { v: typeof PROTOCOL_VERSION; type: 'tool_call'; request_id: string; call_id: string; name: string; arguments: string }
+  | { v: typeof PROTOCOL_VERSION; type: 'question'; request_id: string; call_id: string; questions: RuntimeQuestion[] }
   | {
     v: typeof PROTOCOL_VERSION
     type: 'tool_result'
@@ -117,7 +267,18 @@ export type OutboundFrame =
     resume_rejected: boolean
     error?: { code: string; message: string }
   }
+  /**
+   * Accepted/applied/rejected state of one inbound `steer` or `queue`, so the
+   * daemon and UI can show whether the message reached the agent's inbox.
+   * `reason` is carried on `rejected` only: `agent_not_ready`,
+   * `run_finished`, `unknown_request_id`, or the delivery error text.
+   */
+  | { v: typeof PROTOCOL_VERSION; type: 'inbox_state'; request_id: string; command: 'steer' | 'queue'; state: 'accepted' | 'applied' }
+  | { v: typeof PROTOCOL_VERSION; type: 'inbox_state'; request_id: string; command: 'steer' | 'queue'; state: 'rejected'; reason: string }
   | { v: typeof PROTOCOL_VERSION; type: 'protocol_error'; code: string; message: string }
+
+/** One `inbox_state` frame in any of its three states. */
+export type InboxStateFrame = Extract<OutboundFrame, { type: 'inbox_state' }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -142,6 +303,17 @@ function requiredString(value: unknown, field: string): string {
 function optionalString(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null || value === '') return undefined
   return requiredString(value, field)
+}
+
+function sessionId(value: unknown, field: string): string {
+  const id = requiredString(value, field)
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) throw new Error(`${field} must be a valid session id`)
+  return id
+}
+
+function optionalSessionId(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  return sessionId(value, field)
 }
 
 function stringArray(value: unknown, field: string): string[] {
@@ -246,21 +418,81 @@ export function parseInboundCommand(line: string): InboundCommand {
       request_id: requiredString(command.request_id, 'cancel.request_id'),
     }
   }
+  if (type === 'answer') {
+    assertOnlyKeys(command, ['v', 'type', 'request_id', 'call_id', 'answers'], 'answer command')
+    const rawAnswers = command.answers
+    if (!Array.isArray(rawAnswers)) throw new Error('answer.answers must be an array')
+    const answers: RuntimeAnswerItem[] = rawAnswers.map((entry, index) => {
+      const field = `answer.answers[${index}]`
+      const item = assertRecord(entry, field)
+      assertOnlyKeys(item, ['id', 'selected', 'custom'], field)
+      const custom = optionalString(item.custom, `${field}.custom`)
+      return {
+        id: requiredString(item.id, `${field}.id`),
+        selected: stringArray(item.selected, `${field}.selected`),
+        ...custom === undefined ? {} : { custom },
+      }
+    })
+    return {
+      v: PROTOCOL_VERSION,
+      type,
+      request_id: requiredString(command.request_id, 'answer.request_id'),
+      call_id: requiredString(command.call_id, 'answer.call_id'),
+      answers,
+    }
+  }
+  if (type === 'steer' || type === 'queue') {
+    assertOnlyKeys(command, ['v', 'type', 'request_id', 'message'], `${type} command`)
+    return {
+      v: PROTOCOL_VERSION,
+      type,
+      request_id: requiredString(command.request_id, `${type}.request_id`),
+      message: requiredString(command.message, `${type}.message`),
+    }
+  }
+  if (type === 'summarize') {
+    assertOnlyKeys(command, ['v', 'type', 'request_id', 'session_id', 'model', 'max_tokens'], 'summarize command')
+    const maxTokens = optionalPositiveInteger(command.max_tokens, 'summarize.max_tokens')
+    return {
+      v: PROTOCOL_VERSION,
+      type,
+      request_id: requiredString(command.request_id, 'summarize.request_id'),
+      session_id: sessionId(command.session_id, 'summarize.session_id'),
+      ...parseModel(command.model) === undefined ? {} : { model: parseModel(command.model) },
+      ...maxTokens === undefined ? {} : { max_tokens: maxTokens },
+    }
+  }
   if (type === 'execute') {
     assertOnlyKeys(
       command,
-      ['v', 'type', 'request_id', 'cwd', 'prompt', 'resume_session_id', 'model', 'reasoning_effort', 'mcp_servers'],
+      [
+        'v', 'type', 'request_id', 'cwd', 'prompt', 'resume_session_id',
+        'fork_parent', 'seed', 'model', 'reasoning_effort', 'mcp_servers',
+      ],
       'execute command',
     )
+    const forkParent = optionalSessionId(command.fork_parent, 'execute.fork_parent')
+    const seed = optionalString(command.seed, 'execute.seed')
+    if (forkParent !== undefined && command.resume_session_id !== undefined && command.resume_session_id !== '') {
+      throw new Error('execute.fork_parent and execute.resume_session_id are mutually exclusive')
+    }
+    if (forkParent !== undefined && seed === undefined) {
+      throw new Error('execute.fork_parent requires execute.seed')
+    }
+    if (forkParent === undefined && seed !== undefined) {
+      throw new Error('execute.seed requires execute.fork_parent')
+    }
     return {
       v: PROTOCOL_VERSION,
       type,
       request_id: requiredString(command.request_id, 'execute.request_id'),
       cwd: requiredString(command.cwd, 'execute.cwd'),
       prompt: requiredString(command.prompt, 'execute.prompt'),
-      ...optionalString(command.resume_session_id, 'execute.resume_session_id') === undefined
+      ...optionalSessionId(command.resume_session_id, 'execute.resume_session_id') === undefined
         ? {}
-        : { resume_session_id: optionalString(command.resume_session_id, 'execute.resume_session_id') },
+        : { resume_session_id: optionalSessionId(command.resume_session_id, 'execute.resume_session_id') },
+      ...forkParent === undefined ? {} : { fork_parent: forkParent },
+      ...seed === undefined ? {} : { seed },
       ...parseModel(command.model) === undefined ? {} : { model: parseModel(command.model) },
       ...optionalString(command.reasoning_effort, 'execute.reasoning_effort') === undefined
         ? {}

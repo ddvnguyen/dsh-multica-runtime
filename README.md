@@ -18,8 +18,11 @@ a versioned JSONL protocol over stdio and composes over
 ## Local development
 
 The DSH packages used by this plugin are public npm packages. This checkout is
-currently validated against `@deepseek-ai/dsh@0.2.1-rc.2` and its matching
-`@deepseek-ai/dsh-*` package family. `engines.dsh` declares the supported range
+currently validated against `@deepseek-ai/dsh@0.2.1-rc.2` and `0.2.2-rc.3` and
+their matching `@deepseek-ai/dsh-*` package families; 0.2.2 renamed the subagent
+wait to `waitForTreeWork`, and the bridge calls whichever name the loaded
+service exposes, failing the run when a mounted service exposes neither.
+`engines.dsh` declares the supported range
 (`>=0.2.1-rc.2 <0.3.0`); DSH refuses to load the bundle outside it. DSH 0.1.x
 needs the previous `0.1.0-private.1` build.
 
@@ -58,7 +61,26 @@ The runtime contract includes:
 - canonical Multica MCP configuration translated to DSH stdio or
   streamable-HTTP clients;
 - per-runtime/agent session roots supplied by the Multica daemon;
-- headless one-shot approvals, with no interactive question surface.
+- headless one-shot approvals;
+- ask/plan parity: `ask_user_question` and `exit_plan_mode` park the run on an
+  outbound `question` frame (advertised as `capabilities.questions`) and
+  resolve with the daemon's inbound `answer` command carrying the human's
+  reply; an answer for an unknown or settled question is ignored with a stderr
+  diagnostic, and cancel aborts the wait;
+- steer and queue: inbound `steer` reaches the agent's inbox at its next step
+  boundary and inbound `queue` becomes the run's next turn, advertised as
+  `capabilities.steer`/`capabilities.queue`; each delivery is confirmed on the
+  outbound `inbox_state` frame — `accepted`, then `applied` at that boundary,
+  or `rejected` with a reason — a command naming another request or a finished
+  run never reaches the agent (which keeps `cancel` per session), and a
+  malformed line is reported as `protocol_error` without ending the run;
+- summarize: inbound `summarize` compacts an idle session and reports the
+  summary on a `summary` frame (`capabilities.summarize`); an optional
+  `max_tokens` (positive integer, sent only to a bridge advertising
+  `capabilities.summarize_max_tokens`) caps the summary size. If the summary's
+  token estimate (`ceil(length / 4)`) exceeds it, no `summary` frame is sent
+  and the run ends `failed` with error code `DSH_SUMMARY_OVER_CAP`, and this
+  bridge does not flush the compacted session; equal to `max_tokens` is within budget;
 - narrowly forwards only Multica's server-minted `mat_` task token into DSH's
   otherwise credential-scrubbed shell, so in-task `multica` commands retain
   task attribution without exposing model-provider credentials.
