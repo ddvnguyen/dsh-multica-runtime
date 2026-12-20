@@ -18,6 +18,7 @@ import * as McpClient from '@deepseek-ai/dsh-mcp-client'
 import {
   SessionId,
   SessionForkError,
+  type Session,
   type SessionEvent,
   type TurnEndReason,
 } from '@deepseek-ai/dsh-session'
@@ -61,6 +62,28 @@ import { settleCancelled as settleCancelledAgent, waitForQuiescence, type Subage
 
 export const name = 'multica-dsh-runtime'
 export const inject = ['cmdlineArgs', 'agents', 'agentDefaultModel', 'sessions', 'llm']
+
+/**
+ * Structural view of the optional bili-session service (`biliContext`, from
+ * `@deepseek-ai/dsh-bili-session`): the per-Session billion-context
+ * selection owner a deployment may compose alongside this bridge. Declared
+ * structurally so the bridge stays loadable on harness builds without the
+ * service; only a run launched with `--bili-context` needs it, and that run
+ * fails loudly when the service is absent instead of silently running with
+ * bili off.
+ */
+export interface BiliContextSelectionService {
+  /** Record the bili selection on a blank Session; throws once its first turn starts. */
+  select(session: Session, enabled: boolean): void
+  /** The Session's recorded selection, or `undefined` before any selection event. */
+  selectionOf(session: Session): boolean | undefined
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    biliContext?: BiliContextSelectionService
+  }
+}
 
 const PLUGIN_VERSION = '0.3.0-rc.3'
 
@@ -276,15 +299,72 @@ function protocolError(code: string, message: string): void {
   writeFrame({ v: PROTOCOL_VERSION, type: 'protocol_error', code, message })
 }
 
-function parseMode(args: readonly string[]): 'stdio' | 'probe' | 'list-models' {
-  if (args.length !== 1) {
+export type LaunchMode = 'stdio' | 'probe' | 'list-models'
+
+export interface LaunchArgs {
+  mode: LaunchMode
+  /** The run asked for billion-context (bili) on the session it creates. */
+  biliContext: boolean
+}
+
+/**
+ * Parse the launcher argv: exactly one mode flag, plus optionally
+ * `--bili-context` alongside `--stdio`. Anything else — an unknown flag, a
+ * repeated mode, `--bili-context` on a probe — throws, so a daemon/bridge
+ * version mismatch fails fast at startup instead of silently dropping the
+ * flag (which would run a bili-on request as a bili-off session).
+ */
+export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
+  let mode: LaunchMode | undefined
+  let biliContext = false
+  for (const arg of args) {
+    switch (arg) {
+      case '--stdio':
+      case '--probe':
+      case '--list-models':
+        if (mode !== undefined) {
+          throw new Error('expected exactly one mode: --stdio, --probe, or --list-models')
+        }
+        mode = arg.slice(2) as LaunchMode
+        break
+      case '--bili-context':
+        if (biliContext) throw new Error('--bili-context may be given at most once')
+        biliContext = true
+        break
+      default:
+        throw new Error(`unsupported launch argument: ${String(arg)}`)
+    }
+  }
+  if (mode === undefined) {
     throw new Error('expected exactly one mode: --stdio, --probe, or --list-models')
   }
-  switch (args[0]) {
-    case '--stdio': return 'stdio'
-    case '--probe': return 'probe'
-    case '--list-models': return 'list-models'
-    default: throw new Error(`unsupported mode: ${String(args[0])}`)
+  if (biliContext && mode !== 'stdio') {
+    throw new Error('--bili-context is only valid with --stdio')
+  }
+  return { mode, biliContext }
+}
+
+/**
+ * Record bili-on for a Session this run just created. Mirrors the
+ * session-controller's create-path recording: the selection is appended to
+ * the still-blank Session log during setup, before publication, so the
+ * sticky per-Session value the rest of the deployment reads is durable from
+ * the first turn. Resume paths never call this — a resumed Session's
+ * recorded selection wins over the launch flag.
+ *
+ * @throws when no bili-session service is composed: the run asked for bili
+ * explicitly, so creating the session with bili silently off would violate
+ * the launch contract.
+ */
+export function selectBiliContextForNewSession(
+  biliContext: BiliContextSelectionService | undefined,
+  session: Session,
+): void {
+  if (biliContext === undefined) {
+    throw new Error('--bili-context was given but no biliContext (bili-session) service is composed in this profile')
+  }
+  if (biliContext.selectionOf(session) !== true) {
+    biliContext.select(session, true)
   }
 }
 
@@ -654,10 +734,18 @@ async function createOrResumeAgent(
   ctx: Context,
   active: ActiveRun,
   selection: ModelSelection,
+  biliContext: boolean,
 ): Promise<{ handle: AgentHandle; resumed: boolean; prompt: string }> {
   const agents = ctx.get('agents')
   if (agents === undefined) throw new Error('DSH agent registry is unavailable')
-  const setup = async (agentCtx: Context): Promise<void> => {
+  // One setup shape for every start; only the create paths record the bili
+  // selection (`recordBiliContext`), because a resumed Session's recorded
+  // sticky value must win over the launch flag — and re-selecting on a
+  // started Session would throw once its selection is locked.
+  const makeSetup = (recordBiliContext: boolean): AgentSetup => async (agentCtx: Context, agent: Agent): Promise<void> => {
+    if (recordBiliContext) {
+      selectBiliContextForNewSession(ctx.get('biliContext'), agent.session)
+    }
     agentCtx.on('approval/request', (_request, next) => {
       if (active.cancelRequested) return Promise.resolve<ApprovalOutcome>('cancelled')
       return Promise.resolve<ApprovalOutcome>('allowed-once').catch(() => next())
@@ -697,6 +785,8 @@ async function createOrResumeAgent(
       await agentCtx.plugin(McpClient, mcpConfig(server, active.command.cwd))
     }
   }
+  const setup = makeSetup(false)
+  const createSetup = makeSetup(biliContext)
   const options = { provider: selection.provider, model: selection.model }
   if (active.command.fork_parent !== undefined) {
     // S3-B2 (M-138): a cold parent with a fresh summary. Create a NEW session
@@ -711,7 +801,9 @@ async function createOrResumeAgent(
         cwd: active.command.cwd,
         forkParent,
         agentOptions: options,
-        setup,
+        // The seeded child is a new Session, so it records the launch flag;
+        // the resume fallback above keeps the plain setup.
+        setup: createSetup,
       },
     )
     return {
@@ -729,7 +821,7 @@ async function createOrResumeAgent(
       sessionId: SessionId(`multica-${randomUUID()}`),
       meta: { cwd: active.command.cwd },
       agentOptions: options,
-      setup,
+      setup: createSetup,
     })
     return { handle, resumed: false, prompt: active.command.prompt }
   }
@@ -755,14 +847,14 @@ export function rejectPendingInbox(active: ActiveRun): void {
   active.inbox.pending = []
 }
 
-async function execute(ctx: Context, active: ActiveRun): Promise<number> {
+async function execute(ctx: Context, active: ActiveRun, biliContext: boolean): Promise<number> {
   const sessions = ctx.get('sessions')
   if (sessions === undefined) throw new Error('DSH session service is unavailable')
   let handle: AgentHandle | undefined
   try {
     if (!isAbsolute(active.command.cwd)) throw new Error('execute.cwd must be an absolute path')
     const selection = await resolveSelection(ctx, active.command)
-    const created = await createOrResumeAgent(ctx, active, selection)
+    const created = await createOrResumeAgent(ctx, active, selection, biliContext)
     handle = created.handle
     // Apply model selection via the new 0.3.0 API: agent.model.select(selection)
     handle.agent.model.select({ provider: selection.provider, model: selection.model, ...(selection.reasoningEffort !== undefined ? { reasoningEffort: selection.reasoningEffort } : {}) })
@@ -945,7 +1037,7 @@ async function summarize(ctx: Context, command: SummarizeCommand): Promise<numbe
   }
 }
 
-async function stdio(ctx: Context): Promise<number> {
+async function stdio(ctx: Context, biliContext: boolean): Promise<number> {
   const forwarding = await installMulticaTerminalEnvironment(ctx)
   if (forwarding !== undefined && !forwarding.forwarded) {
     // Fail loudly at boot instead of twenty seconds later, as an opaque
@@ -1079,7 +1171,7 @@ async function stdio(ctx: Context): Promise<number> {
   }
   const active = activeRef.current
   if (active === undefined) return 1
-  const code = await execute(ctx, active)
+  const code = await execute(ctx, active, biliContext)
   activeRef.finished = true
   input.close()
   return code
@@ -1094,7 +1186,7 @@ async function run(ctx: Context): Promise<void> {
   }
   let code = 1
   try {
-    const mode = parseMode(cmdlineArgs.get())
+    const { mode, biliContext } = parseLaunchArgs(cmdlineArgs.get())
     if (mode === 'probe') {
       writeFrame({
         v: PROTOCOL_VERSION,
@@ -1108,7 +1200,7 @@ async function run(ctx: Context): Promise<void> {
       writeFrame({ v: PROTOCOL_VERSION, type: 'models', models: await listModels(ctx) })
       code = 0
     } else {
-      code = await stdio(ctx)
+      code = await stdio(ctx, biliContext)
     }
   } catch (error: unknown) {
     writeDiagnostic(errorMessage(error))
