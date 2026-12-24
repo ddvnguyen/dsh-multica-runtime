@@ -111,4 +111,36 @@ describe('session hub spool (M-966)', () => {
     await expect(spool.load()).resolves.toBeUndefined()
     expect(warn).toHaveBeenCalledOnce()
   })
+
+
+  it('drain sends every batch until the session is empty', async () => {
+    const { fn, requests } = fakeFetch([{ status: 200 }, { status: 200 }])
+    const spool = new SessionHubSpool({ hubUrl: 'http://dsh', token: 'tok', dir, fetch: fn, batchSize: 2 })
+    for (let i = 1; i <= 4; i++) spool.record('sess-1', '/work', event(i))
+    await spool.drain(1000)
+    expect(spool.queued('sess-1')).toBe(0)
+    expect(requests).toHaveLength(2)
+  })
+
+  it('drain awaits an in-flight flush instead of racing past it', async () => {
+    let resolveFetch: ((value: Response) => void) | undefined
+    const fetchFn = vi.fn(async () => new Promise<Response>(resolve => { resolveFetch = resolve }))
+    const spool = new SessionHubSpool({ hubUrl: 'http://dsh', token: 'tok', dir, fetch: fetchFn as unknown as typeof globalThis.fetch, batchSize: 2 })
+    spool.record('sess-1', '/work', event(1))
+    spool.record('sess-1', '/work', event(2))
+    const inFlight = spool.flush()
+    setTimeout(() => resolveFetch?.({ ok: true, status: 200, statusText: 'OK' } as Response), 20)
+    await spool.drain(1000)
+    await inFlight
+    expect(spool.queued('sess-1')).toBe(0)
+  })
+
+  it('drain awaits pending disk writes before resolving', async () => {
+    const { fn } = fakeFetch([{ status: 200 }])
+    const spool = new SessionHubSpool({ hubUrl: 'http://dsh', token: 'tok', dir, fetch: fn })
+    spool.record('sess-1', '/work', event(1))
+    await spool.drain(1000)
+    await expect(readFile(join(dir, 'sess-1.json'), 'utf8')).rejects.toThrow()
+  })
+
 })

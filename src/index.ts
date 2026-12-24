@@ -1058,12 +1058,10 @@ async function stdio(ctx: Context, biliContext: boolean): Promise<number> {
   }
   const settleSpool = async (code: number): Promise<number> => {
     if (spool !== undefined) {
-      // Bounded best-effort tail flush; a hung hub never holds the run's exit.
-      await Promise.race([
-        spool.flush(),
-        new Promise<void>(resolve => setTimeout(resolve, 1500)),
-      ])
-      spool.stop()
+      // Final drain: await any in-flight flush, send batches until empty or the
+      // deadline, and await pending disk writes. Bounded so a hung hub cannot
+      // hold the run's exit.
+      await spool.drain(1500)
     }
     return code
   }

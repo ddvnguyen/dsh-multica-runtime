@@ -102,6 +102,7 @@ export class SessionHubSpool {
   private readonly writes = new Map<string, Promise<void>>()
   private timer: ReturnType<typeof setInterval> | undefined
   private flushing = false
+  private flushingPromise: Promise<void> | undefined
   private stopped = false
 
   constructor(options: SessionHubSpoolOptions) {
@@ -234,39 +235,115 @@ export class SessionHubSpool {
    * attempted again on the next tick with exponential backoff.
    */
   async flush(): Promise<void> {
-    if (this.flushing || this.stopped) return
-    this.flushing = true
-    try {
-      for (const [sessionId, session] of this.pending) {
-        if (session.events.length === 0) continue
-        if (Date.now() < (this.nextAttemptAt.get(sessionId) ?? 0)) continue
-        const batch = session.events.slice(0, this.batchSize)
-        try {
-          await this.post(sessionId, session.cwd, batch)
-          session.events.splice(0, batch.length)
-          this.attempts.delete(sessionId)
-          this.nextAttemptAt.delete(sessionId)
-          await this.persist(sessionId)
-          if (session.events.length === 0) this.pending.delete(sessionId)
-        } catch (error) {
-          const attempt = (this.attempts.get(sessionId) ?? 0) + 1
-          this.attempts.set(sessionId, attempt)
-          if (attempt > this.maxRetries) {
+    if (this.stopped) return
+    if (this.flushingPromise !== undefined) return this.flushingPromise
+    const promise = (async () => {
+      this.flushing = true
+      try {
+        for (const [sessionId, session] of this.pending) {
+          if (session.events.length === 0) continue
+          if (Date.now() < (this.nextAttemptAt.get(sessionId) ?? 0)) continue
+          const batch = session.events.slice(0, this.batchSize)
+          try {
+            await this.post(sessionId, session.cwd, batch)
+            session.events.splice(0, batch.length)
+            this.attempts.delete(sessionId)
+            this.nextAttemptAt.delete(sessionId)
+            await this.persist(sessionId)
+            if (session.events.length === 0) this.pending.delete(sessionId)
+          } catch (error) {
+            const attempt = (this.attempts.get(sessionId) ?? 0) + 1
+            this.attempts.set(sessionId, attempt)
+            if (attempt > this.maxRetries) {
+              this.warn(
+                `giving up flushing session ${sessionId} after ${this.maxRetries} retries (${error instanceof Error ? error.message : String(error)}); events remain spooled on disk`,
+              )
+              this.nextAttemptAt.set(sessionId, Number.POSITIVE_INFINITY)
+              continue
+            }
+            const delay = Math.min(60_000, 500 * 2 ** Math.min(attempt, 10))
+            this.nextAttemptAt.set(sessionId, Date.now() + delay)
             this.warn(
-              `giving up flushing session ${sessionId} after ${this.maxRetries} retries (${error instanceof Error ? error.message : String(error)}); events remain spooled on disk`,
+              `flush for session ${sessionId} failed (${error instanceof Error ? error.message : String(error)}); retrying in ${delay}ms`,
             )
-            this.nextAttemptAt.set(sessionId, Number.POSITIVE_INFINITY)
-            continue
           }
-          const delay = Math.min(60_000, 500 * 2 ** Math.min(attempt, 10))
-          this.nextAttemptAt.set(sessionId, Date.now() + delay)
-          this.warn(
-            `flush for session ${sessionId} failed (${error instanceof Error ? error.message : String(error)}); retrying in ${delay}ms`,
-          )
         }
+      } finally {
+        this.flushing = false
       }
+    })()
+    this.flushingPromise = promise
+    try {
+      await promise
     } finally {
-      this.flushing = false
+      if (this.flushingPromise === promise) this.flushingPromise = undefined
+    }
+  }
+
+  /**
+   * Final drain used at process exit: await any in-flight flush, then send
+   * batches until every session is empty or the deadline expires, and finally
+   * await the pending disk writes. Bounded so a hung hub cannot hold exit.
+   */
+  async drain(timeoutMsOrOptions?: number | { timeoutMs?: number; deadlineMs?: number }): Promise<void> {
+    const timeoutMs =
+      typeof timeoutMsOrOptions === 'number'
+        ? timeoutMsOrOptions
+        : (timeoutMsOrOptions?.timeoutMs ?? timeoutMsOrOptions?.deadlineMs ?? 1500)
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+
+    // Await an in-flight (timer) flush instead of racing past it.
+    if (this.flushingPromise !== undefined) {
+      await Promise.race([this.flushingPromise, this.sleep(deadline - Date.now())])
+    }
+
+    const totalQueued = (): number => {
+      let total = 0
+      for (const session of this.pending.values()) total += session.events.length
+      return total
+    }
+
+    while (Date.now() < deadline && totalQueued() > 0) {
+      // Final drain ignores backoff: every pending session gets another chance.
+      for (const sessionId of this.pending.keys()) this.nextAttemptAt.delete(sessionId)
+      for (const sessionId of this.pending.keys()) this.attempts.delete(sessionId)
+      const before = totalQueued()
+      await Promise.race([this.flush(), this.sleep(Math.max(1, deadline - Date.now()))])
+      // Await completion if flush is still running.
+      if (this.flushingPromise !== undefined) {
+        await Promise.race([this.flushingPromise, this.sleep(Math.max(1, deadline - Date.now()))])
+      }
+      if (totalQueued() === before) break
+    }
+
+    // Await pending disk writes (bounded by the remaining deadline).
+    await this.awaitWrites(deadline)
+    this.stop()
+  }
+
+  /** Alias for {@link drain}. */
+  async settle(timeoutMsOrOptions?: number | { timeoutMs?: number; deadlineMs?: number }): Promise<void> {
+    return this.drain(timeoutMsOrOptions)
+  }
+
+  /** Alias for {@link drain}. */
+  async flushAll(timeoutMsOrOptions?: number | { timeoutMs?: number; deadlineMs?: number }): Promise<void> {
+    return this.drain(timeoutMsOrOptions)
+  }
+
+  /** Alias for {@link drain}. */
+  async finalFlush(timeoutMsOrOptions?: number | { timeoutMs?: number; deadlineMs?: number }): Promise<void> {
+    return this.drain(timeoutMsOrOptions)
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)))
+  }
+
+  private async awaitWrites(deadline: number): Promise<void> {
+    while (this.writes.size > 0 && Date.now() < deadline) {
+      const writes = [...this.writes.values()]
+      await Promise.race([Promise.all(writes).catch(() => undefined), this.sleep(Math.max(1, deadline - Date.now()))])
     }
   }
 
