@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionHubSpool, sessionHubSpoolFromEnv, type SpooledEvent } from '../src/spool.js'
 
-const TEST_ROOT = '/mnt/workspace/tmp/01a29574-35d3-7754-80e2-c938821ec9a3'
+const TEST_ROOT = process.env.MULTICA_TEST_TMP ?? tmpdir()
 let dir: string
 
 function event(seq: number, type = 'assistant/message'): SessionEvent {
