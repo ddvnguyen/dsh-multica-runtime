@@ -59,6 +59,7 @@ import {
   summaryTokenEstimate,
 } from './summary-budget.js'
 import { settleCancelled as settleCancelledAgent, waitForQuiescence, type SubagentLifecycle } from './lifecycle.js'
+import { sessionHubSpoolFromEnv, type SessionHubSpool } from './spool.js'
 
 export const name = 'multica-dsh-runtime'
 export const inject = ['cmdlineArgs', 'agents', 'agentDefaultModel', 'sessions', 'llm']
@@ -1048,7 +1049,24 @@ async function stdio(ctx: Context, biliContext: boolean): Promise<number> {
     )
   }
   const activeRef: { current?: ActiveRun; finished: boolean } = { finished: false }
+  // S6: forward this worker's session events to the central DSH session hub.
+  // Unconfigured runs keep the exact previous behavior — no spool, no network.
+  const spool: SessionHubSpool | undefined = sessionHubSpoolFromEnv(process.env)
+  if (spool !== undefined) {
+    await spool.load()
+    spool.start()
+  }
+  const settleSpool = async (code: number): Promise<number> => {
+    if (spool !== undefined) {
+      // Final drain: await any in-flight flush, send batches until empty or the
+      // deadline, and await pending disk writes. Bounded so a hung hub cannot
+      // hold the run's exit.
+      await spool.drain(1500)
+    }
+    return code
+  }
   ctx.on('session/event', (session, event: SessionEvent) => {
+    spool?.record(String(session.id), session.header.cwd, event)
     if (activeRef.current !== undefined) observeSessionEvent(activeRef.current, session, event)
   })
 
@@ -1165,13 +1183,13 @@ async function stdio(ctx: Context, biliContext: boolean): Promise<number> {
     return 1
   }
   if (first.type === 'summarize') {
-    const code = await summarize(ctx, first)
+    const code = await settleSpool(await summarize(ctx, first))
     input.close()
     return code
   }
   const active = activeRef.current
-  if (active === undefined) return 1
-  const code = await execute(ctx, active, biliContext)
+  if (active === undefined) return await settleSpool(1)
+  const code = await settleSpool(await execute(ctx, active, biliContext))
   activeRef.finished = true
   input.close()
   return code
