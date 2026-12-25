@@ -187,18 +187,19 @@ export class SessionHubSpool {
   }
 
   /**
-   * Record one event for a session. Non-blocking: the caller never awaits the
+   * Record events for a session. Non-blocking: the caller never awaits the
    * network, and a duplicate seq is dropped rather than forwarded twice.
    */
-  record(sessionId: string, cwd: string | undefined, event: SessionEvent): void {
+  record(sessionId: string, cwd: string | undefined, ...events: readonly SessionEvent[]): void {
     if (spoolFileName(sessionId) === undefined) {
       this.warn(`ignoring event for unsafe session id ${JSON.stringify(sessionId)}`)
       return
     }
-    const spooled = toSpooledEvent(event)
     const highest = this.highestSeq.get(sessionId) ?? -1
-    if (spooled.seq <= highest) return
-    this.highestSeq.set(sessionId, spooled.seq)
+    const fresh = events.filter(event => event.seq > highest).map(toSpooledEvent)
+    const newest = fresh.at(-1)
+    if (newest === undefined) return
+    this.highestSeq.set(sessionId, newest.seq)
 
     let session = this.pending.get(sessionId)
     if (session === undefined) {
@@ -207,7 +208,7 @@ export class SessionHubSpool {
     } else if (cwd !== undefined && session.cwd === undefined) {
       session.cwd = cwd
     }
-    session.events.push(spooled)
+    for (const event of fresh) session.events.push(event)
     void this.persist(sessionId)
   }
 

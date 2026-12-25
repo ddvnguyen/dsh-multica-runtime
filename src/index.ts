@@ -1065,8 +1065,16 @@ async function stdio(ctx: Context, biliContext: boolean): Promise<number> {
     }
     return code
   }
+  // A resumed session's stored history never publishes, and the hub can only
+  // create a log from seq 0, so send it ahead of the first live event.
+  const backfilled = new Set<string>()
   ctx.on('session/event', (session, event: SessionEvent) => {
-    spool?.record(String(session.id), session.header.cwd, event)
+    if (spool !== undefined) {
+      const id = String(session.id)
+      const history = backfilled.has(id) ? [] : (session.snapshotEvents?.() ?? []).filter(past => past.seq < event.seq)
+      backfilled.add(id)
+      spool.record(id, session.header.cwd, ...history, event)
+    }
     if (activeRef.current !== undefined) observeSessionEvent(activeRef.current, session, event)
   })
 

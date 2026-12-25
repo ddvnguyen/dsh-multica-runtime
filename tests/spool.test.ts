@@ -55,6 +55,7 @@ describe('session hub spool (M-966)', () => {
     const spool = new SessionHubSpool({ hubUrl: 'http://dsh', token: 'tok', dir, warn })
     spool.record('sess-1', '/work', event(1))
     spool.record('sess-1', '/work', event(1)) // duplicate
+    spool.record('sess-1', '/work', event(0), event(1)) // already covered history
     spool.record('sess-1', '/work', event(2))
     spool.record('../escape', '/work', event(3))
     expect(spool.queued('sess-1')).toBe(2)
