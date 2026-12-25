@@ -30,6 +30,9 @@ export interface SpooledEvent {
   type: string
   seq: number
   data: unknown
+  /** How a message event joins the surface; the hub cannot append one without it. */
+  surfaceOp?: unknown
+  sourceEventSeqs?: unknown
 }
 
 /** Session id plus the events pending for it. */
@@ -75,7 +78,14 @@ function spoolFileName(sessionId: string): string | undefined {
 
 /** Extract the fields we forward from a dsh event without depending on its full type. */
 function toSpooledEvent(event: SessionEvent): SpooledEvent {
-  return { type: event.type, seq: event.seq, data: (event as { data?: unknown }).data }
+  const { data, surfaceOp, sourceEventSeqs } = event as { data?: unknown; surfaceOp?: unknown; sourceEventSeqs?: unknown }
+  return {
+    type: event.type,
+    seq: event.seq,
+    data,
+    ...(surfaceOp === undefined ? {} : { surfaceOp }),
+    ...(sourceEventSeqs === undefined ? {} : { sourceEventSeqs }),
+  }
 }
 
 /**

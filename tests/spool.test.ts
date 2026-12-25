@@ -78,6 +78,14 @@ describe('session hub spool (M-966)', () => {
     expect(spool.queued('sess-1')).toBe(0)
   })
 
+  it('keeps the surface fields the hub needs to append message events', async () => {
+    const { fn, requests } = fakeFetch([{ status: 200 }])
+    const spool = new SessionHubSpool({ hubUrl: 'http://dsh', token: 'tok', dir, fetch: fn })
+    spool.record('sess-1', '/work', { ...event(1), surfaceOp: 'append', sourceEventSeqs: [0] } as unknown as SessionEvent)
+    await spool.flush()
+    expect(requests[0]!.body.events[0]).toMatchObject({ surfaceOp: 'append', sourceEventSeqs: [0] })
+  })
+
   it('retries failed batches and clears them after success', async () => {
     const { fn, requests } = fakeFetch([{ status: 503 }, { status: 200 }])
     const spool = new SessionHubSpool({ hubUrl: 'http://dsh', token: 'tok', dir, fetch: fn })
