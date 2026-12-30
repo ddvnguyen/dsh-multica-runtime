@@ -60,7 +60,7 @@
 - id: tool-registry-ptc
   disabled: false
   config:
-    presentation: !!js process.env.MULTICA_DSH_TOOLS_MODE ?? 'codemode'
+    presentation: !!js process.env.DSH_TOOLS_MODE ?? 'codemode'
     nativeTools:
       - ask_user_question
       - exit_plan_mode
