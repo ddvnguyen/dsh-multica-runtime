@@ -1,0 +1,49 @@
+# CI gate for ddvnguyen/dsh-multica-runtime.
+#
+# The job is named `ci` on purpose: that exact name is the required status
+# check on `main` and `multica-moct`.
+#
+# Order: frozen install -> typecheck -> test -> build (via `pnpm check`). The
+# same two commands are what a reviewer runs locally, so a green run means the
+# tree is reproducible from the committed lockfile.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main, multica-moct]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        # Version comes from package.json `packageManager` (pnpm@10.28.2).
+        uses: pnpm/action-setup@v4
+
+      - name: Setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Check
+        run: pnpm check

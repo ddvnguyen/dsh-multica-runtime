@@ -33,6 +33,7 @@
     "node": "^22.19.0 || >=24.0.0",
     "dsh": ">=0.3.0-rc.3 <0.4.0"
   },
+  "packageManager": "pnpm@10.28.2",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
