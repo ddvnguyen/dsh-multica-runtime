@@ -1,7 +1,7 @@
 # CI gate for ddvnguyen/dsh-multica-runtime.
 #
-# The job is named `ci` on purpose: that exact name is the required status
-# check on `main` and `multica-moct`.
+# The job is named `ci` so branch protection can require it by that name (none
+# is configured on `main` or `multica-moct` yet).
 #
 # Order: frozen install -> typecheck -> test -> build (via `pnpm check`). The
 # same two commands are what a reviewer runs locally, so a green run means the
